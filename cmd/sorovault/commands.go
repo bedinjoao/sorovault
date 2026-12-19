@@ -238,16 +238,10 @@ without contacting RPC.`,
 					return writeJSON(cmd.OutOrStdout(), snapshot)
 				}
 
-				file, err := os.Create(path) //nolint:gosec // the path is the operator's --output argument
-				if err != nil {
-					return fmt.Errorf("creating %s: %w", path, err)
-				}
-				if err := writeJSON(file, snapshot); err != nil {
-					_ = file.Close()
-					return fmt.Errorf("writing %s: %w", path, err)
-				}
-				if err := file.Close(); err != nil {
-					return fmt.Errorf("writing %s: %w", path, err)
+				if err := writeFileAtomic(path, func(w io.Writer) error {
+					return writeJSON(w, snapshot)
+				}); err != nil {
+					return err
 				}
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "wrote %s (%d contract(s))\n", path, len(snapshot.Contracts))
 				return nil
@@ -257,6 +251,35 @@ without contacting RPC.`,
 
 	cmd.Flags().StringVarP(&output, "output", "o", "", "write to this file instead of stdout")
 	return cmd
+}
+
+func writeFileAtomic(path string, write func(io.Writer) error) error {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	tmp, err := os.CreateTemp(dir, "."+base+".tmp-*") //nolint:gosec // the path is the operator's --output argument
+	if err != nil {
+		return fmt.Errorf("creating %s: %w", path, err)
+	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpName) //nolint:gosec // tmpName was created by os.CreateTemp in the target directory
+		}
+	}()
+
+	if err := write(tmp); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil { //nolint:gosec // the path is the operator's --output argument
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	committed = true
+	return nil
 }
 
 func newImportCmd() *cobra.Command {

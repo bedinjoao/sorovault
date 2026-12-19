@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -220,4 +224,55 @@ func TestKeygenCommand(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, stderr.String(), signer.KeyID())
 	assert.NotContains(t, stderr.String(), strings.TrimSpace(stdout.String()), "the seed goes to stdout only")
+}
+
+func TestWriteFileAtomic(t *testing.T) {
+	t.Parallel()
+
+	t.Run("replaces existing file on success without leaving temp files", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		target := filepath.Join(dir, "export.json")
+		require.NoError(t, os.WriteFile(target, []byte("old-backup"), 0o600))
+
+		err := writeFileAtomic(target, func(w io.Writer) error {
+			_, err := w.Write([]byte("new-backup"))
+			return err
+		})
+		require.NoError(t, err)
+
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		assert.Equal(t, "new-backup", string(got))
+
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Len(t, entries, 1, "no temporary files should remain after rename")
+		assert.Equal(t, "export.json", entries[0].Name())
+	})
+
+	t.Run("preserves existing file and cleans up temp file on write failure", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		target := filepath.Join(dir, "export.json")
+		require.NoError(t, os.WriteFile(target, []byte("good-backup"), 0o600))
+
+		writeErr := errors.New("disk full")
+		err := writeFileAtomic(target, func(w io.Writer) error {
+			_, _ = w.Write([]byte("partial"))
+			return writeErr
+		})
+		require.ErrorIs(t, err, writeErr)
+
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		assert.Equal(t, "good-backup", string(got), "failed export must not truncate previous backup")
+
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Len(t, entries, 1, "temporary file must be removed on failure")
+		assert.Equal(t, "export.json", entries[0].Name())
+	})
 }
