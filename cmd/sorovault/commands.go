@@ -115,7 +115,7 @@ search matches. Adding again without --name keeps the existing name.`,
 func loadContractIDs(args []string, path string, input io.Reader) ([]string, error) {
 	ids := append([]string(nil), args...)
 	if path == "" {
-		return ids, nil
+		return dedupeIDs(ids), nil
 	}
 
 	reader := input
@@ -139,7 +139,22 @@ func loadContractIDs(args []string, path string, input io.Reader) ([]string, err
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("reading contract ID file %s: %w", path, err)
 	}
-	return ids, nil
+	return dedupeIDs(ids), nil
+}
+
+// dedupeIDs removes repeated contract IDs while preserving first-seen order,
+// so passing the same contract twice does not fetch it twice.
+func dedupeIDs(ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
 }
 
 func newRemoveCmd() *cobra.Command {
@@ -168,6 +183,13 @@ the command asks for confirmation before deleting anything.`,
 					if net, err = a.registry.Network(ctx); err != nil {
 						return err
 					}
+				}
+
+				// Check the contract is registered before asking for
+				// confirmation: prompting to delete something that does not
+				// exist only wastes the operator's answer.
+				if _, err := a.registry.Store().GetContract(ctx, net, contractID); err != nil {
+					return err
 				}
 
 				if !yes {
@@ -327,10 +349,11 @@ it works when the network is unavailable.`,
 			}
 
 			return withStore(cmd.Context(), func(ctx context.Context, s store.Store) error {
-				if err := s.Import(ctx, &snapshot, merge); err != nil {
+				sum, err := s.Import(ctx, &snapshot, merge)
+				if err != nil {
 					return err
 				}
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "imported %d contract(s)\n", len(snapshot.Contracts))
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "imported %d contract(s), skipped %d already present\n", sum.Added, sum.Skipped)
 				return nil
 			})
 		},
@@ -1084,6 +1107,8 @@ func writeMigrationStatus(w io.Writer, report migrateStatusReport) error {
 type doctorCheck struct {
 	// Name identifies the check in the report.
 	Name string
+	// Timeout bounds the check. Zero means config.DefaultRPCTimeout.
+	Timeout time.Duration
 	// Run performs the check. It returns a line describing what it found,
 	// or an error if the check failed.
 	Run func(ctx context.Context) (string, error)
@@ -1128,6 +1153,8 @@ type doctorDeps struct {
 	Passphrase func(ctx context.Context) (string, error)
 	// ExpectPassphrase is the network the operator configured.
 	ExpectPassphrase string
+	// Timeout bounds each check. Zero means config.DefaultRPCTimeout.
+	Timeout time.Duration
 	// Close releases whatever the dependencies hold.
 	Close func() error
 }
@@ -1219,6 +1246,7 @@ func newDoctorDeps(cfg *config.Config) (doctorDeps, error) {
 		},
 		Passphrase:       readPassphrase,
 		ExpectPassphrase: cfg.NetworkPassphrase,
+		Timeout:          cfg.RPCTimeout,
 		Close:            fetcher.Close,
 	}, nil
 }
@@ -1226,9 +1254,14 @@ func newDoctorDeps(cfg *config.Config) (doctorDeps, error) {
 // doctorChecks builds the checks a doctor run performs, in the order they
 // are reported.
 func doctorChecks(deps doctorDeps) []doctorCheck {
+	timeout := deps.Timeout
+	if timeout <= 0 {
+		timeout = config.DefaultRPCTimeout
+	}
 	return []doctorCheck{
 		{
-			Name: "database",
+			Name:    "database",
+			Timeout: timeout,
 			Run: func(ctx context.Context) (string, error) {
 				if err := deps.Ping(ctx); err != nil {
 					return "", err
@@ -1237,7 +1270,8 @@ func doctorChecks(deps doctorDeps) []doctorCheck {
 			},
 		},
 		{
-			Name: "migrations",
+			Name:    "migrations",
+			Timeout: timeout,
 			Run: func(ctx context.Context) (string, error) {
 				current, latest, dirty, err := deps.Migrations(ctx)
 				if err != nil {
@@ -1253,7 +1287,8 @@ func doctorChecks(deps doctorDeps) []doctorCheck {
 			},
 		},
 		{
-			Name: "rpc",
+			Name:    "rpc",
+			Timeout: timeout,
 			Run: func(ctx context.Context) (string, error) {
 				passphrase, err := deps.Passphrase(ctx)
 				if err != nil {
@@ -1263,7 +1298,8 @@ func doctorChecks(deps doctorDeps) []doctorCheck {
 			},
 		},
 		{
-			Name: "passphrase",
+			Name:    "passphrase",
+			Timeout: timeout,
 			Run: func(ctx context.Context) (string, error) {
 				passphrase, err := deps.Passphrase(ctx)
 				if err != nil {
@@ -1285,7 +1321,13 @@ func runDoctor(ctx context.Context, checks []doctorCheck) doctorReport {
 	report := doctorReport{OK: true, Checks: make([]doctorResult, 0, len(checks))}
 
 	for _, check := range checks {
-		detail, err := check.Run(ctx)
+		timeout := check.Timeout
+		if timeout <= 0 {
+			timeout = config.DefaultRPCTimeout
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, timeout)
+		detail, err := check.Run(checkCtx)
+		cancel()
 		result := doctorResult{Name: check.Name, OK: err == nil, Detail: detail}
 		if err != nil {
 			result.Error = err.Error()
@@ -1360,7 +1402,7 @@ func printInterface(w io.Writer, s *store.Spec) {
 			_, _ = fmt.Fprintf(w, "  struct %s (%d fields)\n", x.Name, len(x.Fields))
 		}
 		for _, x := range t.Unions {
-			_, _ = fmt.Fprintf(w, "  enum   %s (%d cases)\n", x.Name, len(x.Cases))
+			_, _ = fmt.Fprintf(w, "  union  %s (%d cases)\n", x.Name, len(x.Cases))
 		}
 		for _, x := range t.Enums {
 			_, _ = fmt.Fprintf(w, "  enum   %s (%d cases, u32)\n", x.Name, len(x.Cases))

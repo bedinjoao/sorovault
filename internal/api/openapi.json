@@ -124,7 +124,7 @@
         "security": [{ "bearerToken": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SubscribeRequest" } } } },
         "responses": {
-          "200": { "description": "Subscription registered.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SubscribeResponse" } } } },
+          "201": { "description": "Subscription created.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SubscribeResponse" } } } },
           "400": { "$ref": "#/components/responses/BadRequest" }
         }
       },
@@ -156,7 +156,8 @@
         "description": "Decodes the contractspecv0 section of the uploaded module and returns its interface. Nothing is stored and neither the network nor the database is touched. The body is the raw module, whatever its content type, or a multipart/form-data upload whose first file part carries it. Shares the per-client rate limit with registration and refresh.",
         "operationId": "decodeWasm",
         "parameters": [
-          { "name": "format", "in": "query", "description": "json (the default) returns the interface; ts returns the generated TypeScript client.", "schema": { "type": "string", "enum": ["json", "ts"] } }
+          { "name": "format", "in": "query", "description": "json (the default) returns the interface; ts returns the generated TypeScript client.", "schema": { "type": "string", "enum": ["json", "ts"] } },
+          { "name": "zod", "in": "query", "description": "With format=ts, a non-empty value appends Zod schemas for the declared types and function arguments, matching client.ts?zod.", "schema": { "type": "string" } }
         ],
         "requestBody": {
           "required": true,
@@ -530,7 +531,7 @@
     "/api/audit": {
       "get": {
         "summary": "List the write audit log",
-        "description": "Lists recorded registry write actions (registrations, refreshes, source edits, deprecations and publisher verifications) newest first. Protected by bearer authentication when API tokens are configured.",
+        "description": "Lists recorded registry write actions (registrations, refreshes, source edits, deprecations, publisher verifications, renames and tag updates) newest first. Protected by bearer authentication when API tokens are configured.",
         "operationId": "listAudit",
         "security": [{ "bearerToken": [] }],
         "parameters": [
@@ -932,7 +933,7 @@
         "type": "object",
         "properties": {
           "id": { "type": "integer" },
-          "action": { "type": "string", "description": "Write action performed (register, refresh, update_source, set_deprecation, clear_deprecation, verify_publisher)." },
+          "action": { "type": "string", "description": "Write action performed (register, refresh, update_source, set_deprecation, clear_deprecation, verify_publisher, rename, update_tags)." },
           "network": { "type": "string" },
           "contract_id": { "$ref": "#/components/schemas/ContractID" },
           "client_ip": { "type": "string" },
