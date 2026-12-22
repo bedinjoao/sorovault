@@ -242,7 +242,7 @@ func TestWriteFileAtomic(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		got, err := os.ReadFile(target)
+		got, err := os.ReadFile(target) //nolint:gosec // test reads a file it created in t.TempDir()
 		require.NoError(t, err)
 		assert.Equal(t, "new-backup", string(got))
 
@@ -266,7 +266,7 @@ func TestWriteFileAtomic(t *testing.T) {
 		})
 		require.ErrorIs(t, err, writeErr)
 
-		got, err := os.ReadFile(target)
+		got, err := os.ReadFile(target) //nolint:gosec // test reads a file it created in t.TempDir()
 		require.NoError(t, err)
 		assert.Equal(t, "good-backup", string(got), "failed export must not truncate previous backup")
 
