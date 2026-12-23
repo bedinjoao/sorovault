@@ -10,6 +10,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -129,7 +130,7 @@ func (s *Server) SetSigner(signer *attest.Signer, retired ...ed25519.PublicKey) 
 // Routes returns the API's routes, to be mounted under /api.
 func (s *Server) Routes() chi.Router {
 	r := chi.NewRouter()
-	r.Use(compressResponses("application/json", "text/plain"))
+	r.Use(compressResponses(compressibleTypes...))
 
 	r.Get("/contracts", s.listContracts)
 	// POST /decode stays available in read-only mode: it answers with the
@@ -505,8 +506,8 @@ func multipartWasmFile(r *http.Request) (io.Reader, error) {
 
 func (s *Server) updateContractSource(w http.ResponseWriter, r *http.Request) {
 	var req sourceRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	sourceURL := strings.TrimSpace(req.SourceURL)
@@ -541,8 +542,8 @@ func (s *Server) updateContractSource(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) setContractTags(w http.ResponseWriter, r *http.Request) {
 	var req tagsRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if req.Tags == nil {
@@ -603,8 +604,8 @@ func (s *Server) getKeys(w http.ResponseWriter, _ *http.Request) {
 // authenticates the caller, because the signature is the authentication.
 func (s *Server) verifyPublisher(w http.ResponseWriter, r *http.Request) {
 	var req verifyRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if req.Claim.ContractID != chi.URLParam(r, "id") {
@@ -639,8 +640,8 @@ type deprecationRequest struct {
 // same shape the source endpoint answers with.
 func (s *Server) setContractDeprecation(w http.ResponseWriter, r *http.Request) {
 	var req deprecationRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	network, err := s.network(r)
@@ -733,24 +734,12 @@ func (s *Server) getTypeScriptClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var deprecation *codegen.Deprecation
-	if contract, err := s.reg.Store().GetContract(r.Context(), network, contractID); err == nil && contract.DeprecatedSince != nil {
-		// The client is generated from the interface, but the mark is
-		// on the contract: a generated file exported today should warn
-		// its importer about a migration that happened last week.
-		deprecation = &codegen.Deprecation{
-			Since:     contract.DeprecatedSince.UTC().Format(time.RFC3339),
-			Successor: contract.Successor,
-			Note:      contract.DeprecationNote,
-		}
-	}
-
 	source, err := codegen.TypeScript(stored.Interface, codegen.Source{
 		ContractID:  stored.ContractID,
 		Network:     stored.Network,
 		WasmHash:    stored.WasmHash,
-		Deprecation: deprecation,
-		WithZod:     r.URL.Query().Get("zod") != "",
+		Deprecation: s.clientDeprecation(r.Context(), network, contractID),
+		WithZod:     boolParam(r.URL.Query().Get("zod")),
 	})
 	if err != nil {
 		// The interface decoded, but cannot be expressed as TypeScript —
@@ -761,7 +750,7 @@ func (s *Server) getTypeScriptClient(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.URL.Query().Get("download") != "" {
+	if boolParam(r.URL.Query().Get("download")) {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+contractID+`.client.ts"`)
 	}
 	_, _ = w.Write([]byte(source)) //nolint:gosec // generated TypeScript, served as text/plain with nosniff
@@ -788,9 +777,10 @@ func (s *Server) getGoClient(w http.ResponseWriter, r *http.Request) {
 	}
 
 	source, err := codegen.Go(stored.Interface, codegen.Source{
-		ContractID: stored.ContractID,
-		Network:    stored.Network,
-		WasmHash:   stored.WasmHash,
+		ContractID:  stored.ContractID,
+		Network:     stored.Network,
+		WasmHash:    stored.WasmHash,
+		Deprecation: s.clientDeprecation(r.Context(), network, contractID),
 	}, strings.TrimSpace(r.URL.Query().Get("pkg")))
 	if err != nil {
 		// The interface decoded, but cannot be expressed as Go —
@@ -801,7 +791,7 @@ func (s *Server) getGoClient(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.URL.Query().Get("download") != "" {
+	if boolParam(r.URL.Query().Get("download")) {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+contractID+`.client.go"`)
 	}
 	_, _ = w.Write([]byte(source)) //nolint:gosec // generated Go, served as text/plain with nosniff
@@ -827,9 +817,10 @@ func (s *Server) getPythonClient(w http.ResponseWriter, r *http.Request) {
 	}
 
 	source, err := codegen.Python(stored.Interface, codegen.Source{
-		ContractID: stored.ContractID,
-		Network:    stored.Network,
-		WasmHash:   stored.WasmHash,
+		ContractID:  stored.ContractID,
+		Network:     stored.Network,
+		WasmHash:    stored.WasmHash,
+		Deprecation: s.clientDeprecation(r.Context(), network, contractID),
 	})
 	if err != nil {
 		// The interface decoded, but cannot be expressed as Python —
@@ -840,10 +831,26 @@ func (s *Server) getPythonClient(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if r.URL.Query().Get("download") != "" {
+	if boolParam(r.URL.Query().Get("download")) {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+contractID+`.client.py"`)
 	}
 	_, _ = w.Write([]byte(source)) //nolint:gosec // generated Python, served as text/plain with nosniff
+}
+
+// clientDeprecation returns the deprecation mark to carry into a generated
+// client, or nil when the contract is active. The client is generated from
+// the interface, but the mark is on the contract: a generated file exported
+// today should warn its importer about a migration that happened last week.
+func (s *Server) clientDeprecation(ctx context.Context, network, contractID string) *codegen.Deprecation {
+	contract, err := s.reg.Store().GetContract(ctx, network, contractID)
+	if err != nil || contract.DeprecatedSince == nil {
+		return nil
+	}
+	return &codegen.Deprecation{
+		Since:     contract.DeprecatedSince.UTC().Format(time.RFC3339),
+		Successor: contract.Successor,
+		Note:      contract.DeprecationNote,
+	}
 }
 
 // cacheLifetime is how long a response pinned by ?wasm_hash= may be reused
@@ -920,6 +927,16 @@ func etagMatches(header, etag string) bool {
 // listings stay plain.
 const minCompressBytes = 1024
 
+// compressibleTypes are the content types the API serves that gzip well:
+// JSON documents, generated clients as plain text, the Atom feed and the
+// function argument JSON Schemas.
+var compressibleTypes = []string{
+	"application/json",
+	"text/plain",
+	"application/atom+xml",
+	"application/schema+json",
+}
+
 // compressResponses gzips large responses of the listed content types when
 // the client accepts gzip.
 //
@@ -928,32 +945,49 @@ const minCompressBytes = 1024
 // API responses are bounded and already materialised in memory, so the delay
 // is not visible; the win is that a small response never carries a
 // Content-Encoding it did not need.
+//
+// Every response of a compressible type carries Vary: Accept-Encoding, gzipped
+// or not, because whether it is gzipped depends on that request header. A
+// shared cache that stored a plain copy without it could otherwise hand that
+// copy to a client that asked for gzip, and the other way round.
 func compressResponses(types ...string) func(http.Handler) http.Handler {
 	compressor := middleware.NewCompressor(5, types...)
 	compressible := make(map[string]struct{}, len(types))
 	for _, contentType := range types {
 		compressible[contentType] = struct{}{}
 	}
+	isCompressible := func(h http.Header) bool {
+		contentType, _, _ := strings.Cut(h.Get("Content-Type"), ";")
+		_, ok := compressible[strings.TrimSpace(contentType)]
+		return ok
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !acceptsGzip(r.Header.Get("Accept-Encoding")) ||
-				strings.HasSuffix(r.URL.Path, "/upgrades/stream") {
+			if strings.HasSuffix(r.URL.Path, "/upgrades/stream") {
 				next.ServeHTTP(w, r)
+				return
+			}
+			if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+				next.ServeHTTP(&varyWriter{ResponseWriter: w, compressible: isCompressible}, r)
 				return
 			}
 
 			buffer := newResponseBuffer()
 			next.ServeHTTP(buffer, r)
 
-			contentType, _, _ := strings.Cut(buffer.Header().Get("Content-Type"), ";")
-			_, allowed := compressible[contentType]
+			allowed := isCompressible(buffer.Header())
 			if buffer.body.Len() < minCompressBytes || !allowed ||
 				buffer.Header().Get("Content-Encoding") != "" {
-				buffer.writeTo(w)
+				if allowed {
+					buffer.writeToVaryingOnEncoding(w)
+				} else {
+					buffer.writeTo(w)
+				}
 				return
 			}
 
+			// chi's compressor adds Vary itself when it encodes.
 			compressor.Handler(http.HandlerFunc(func(cw http.ResponseWriter, _ *http.Request) {
 				copyHeader(cw.Header(), buffer.Header())
 				cw.WriteHeader(buffer.status)
@@ -963,8 +997,53 @@ func compressResponses(types ...string) func(http.Handler) http.Handler {
 	}
 }
 
+// addVaryAcceptEncoding adds Accept-Encoding to the Vary header unless it is
+// already listed there.
+func addVaryAcceptEncoding(h http.Header) {
+	for _, value := range h.Values("Vary") {
+		for _, field := range strings.Split(value, ",") {
+			field = strings.TrimSpace(field)
+			if field == "*" || strings.EqualFold(field, "Accept-Encoding") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Accept-Encoding")
+}
+
+// varyWriter passes a response through untouched, except that a response of
+// a compressible type gets Vary: Accept-Encoding when its header is written.
+// It is used for clients that did not accept gzip, whose responses are not
+// buffered.
+type varyWriter struct {
+	http.ResponseWriter
+	compressible func(http.Header) bool
+	wroteHeader  bool
+}
+
+func (v *varyWriter) WriteHeader(status int) {
+	if !v.wroteHeader {
+		v.wroteHeader = true
+		if v.compressible(v.Header()) {
+			addVaryAcceptEncoding(v.Header())
+		}
+	}
+	v.ResponseWriter.WriteHeader(status)
+}
+
+func (v *varyWriter) Write(p []byte) (int, error) {
+	if !v.wroteHeader {
+		v.WriteHeader(http.StatusOK)
+	}
+	return v.ResponseWriter.Write(p)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer, so
+// flushing and deadlines keep working behind this wrapper.
+func (v *varyWriter) Unwrap() http.ResponseWriter { return v.ResponseWriter }
+
 // acceptsGzip reports whether the header allows gzip, honouring an explicit
-// q=0 refusal.
+// refusal: a q-value of zero in any of its spellings (0, 0.0, 0.000).
 func acceptsGzip(header string) bool {
 	for _, part := range strings.Split(header, ",") {
 		fields := strings.Split(part, ";")
@@ -973,8 +1052,10 @@ func acceptsGzip(header string) bool {
 		}
 		for _, parameter := range fields[1:] {
 			name, value, ok := strings.Cut(parameter, "=")
-			if ok && strings.EqualFold(strings.TrimSpace(name), "q") &&
-				strings.TrimSpace(value) == "0" {
+			if !ok || !strings.EqualFold(strings.TrimSpace(name), "q") {
+				continue
+			}
+			if q, err := strconv.ParseFloat(strings.TrimSpace(value), 64); err == nil && q <= 0 {
 				return false
 			}
 		}
@@ -1018,6 +1099,16 @@ func (b *responseBuffer) Write(p []byte) (int, error) {
 
 func (b *responseBuffer) writeTo(w http.ResponseWriter) {
 	copyHeader(w.Header(), b.header)
+	w.WriteHeader(b.status)
+	_, _ = w.Write(b.body.Bytes())
+}
+
+// writeToVaryingOnEncoding is writeTo, adding Accept-Encoding to Vary after
+// the copy, so a Vary that middleware further out already set on w (CORS's
+// Origin) is added to, not replaced.
+func (b *responseBuffer) writeToVaryingOnEncoding(w http.ResponseWriter) {
+	copyHeader(w.Header(), b.header)
+	addVaryAcceptEncoding(w.Header())
 	w.WriteHeader(b.status)
 	_, _ = w.Write(b.body.Bytes())
 }
@@ -1199,7 +1290,7 @@ func (s *Server) getContract(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The header has to be set before the body is written.
-	if r.URL.Query().Get("download") != "" {
+	if boolParam(r.URL.Query().Get("download")) {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+ABIFilename(contractID, cacheHash)+`"`)
 	}
 
@@ -1461,11 +1552,20 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 		events = []model.Event{}
 	}
 
+	// A built-in interface has no WASM behind it, so its identifier is
+	// reported as interface_id, the way the function routes report it.
+	wasmHash, interfaceID := stored.WasmHash, ""
+	if stored.Interface.Builtin {
+		wasmHash = ""
+		interfaceID = stored.WasmHash
+	}
 	writeJSON(w, http.StatusOK, eventListResponse{
-		ContractID: stored.ContractID,
-		Network:    stored.Network,
-		WasmHash:   stored.WasmHash,
-		Events:     events,
+		ContractID:  stored.ContractID,
+		Network:     stored.Network,
+		WasmHash:    wasmHash,
+		InterfaceID: interfaceID,
+		Builtin:     stored.Interface.Builtin,
+		Events:      events,
 	})
 }
 
@@ -1495,8 +1595,8 @@ func (s *Server) listVersions(w http.ResponseWriter, r *http.Request) {
 // registerContract serves POST /api/contracts.
 func (s *Server) registerContract(w http.ResponseWriter, r *http.Request) {
 	var req registerRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 
@@ -1546,8 +1646,8 @@ func (s *Server) registerContract(w http.ResponseWriter, r *http.Request) {
 // shape the source and deprecation endpoints answer with.
 func (s *Server) renameContract(w http.ResponseWriter, r *http.Request) {
 	var req renameRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if req.Name == nil {
@@ -1572,8 +1672,8 @@ func (s *Server) renameContract(w http.ResponseWriter, r *http.Request) {
 // a result of its own.
 func (s *Server) batchRegisterContracts(w http.ResponseWriter, r *http.Request) {
 	var req batchRegisterRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if len(req.ContractIDs) == 0 {
@@ -1700,8 +1800,8 @@ type subscriptionListResponse struct {
 // to sign deliveries.
 func (s *Server) subscribeContract(w http.ResponseWriter, r *http.Request) {
 	var req subscribeRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	req.ContractIDs = normalizeContractIDs(req.ContractIDs)
@@ -1838,9 +1938,10 @@ func (s *Server) errorStatus(r *http.Request, err error) (int, string) {
 }
 
 // isBadContractID reports whether err came from strkey rejecting an address.
+// The stellar package wraps ErrInvalidContractID, so the check survives any
+// reworded message: errors.Is replaces matching on the error text.
 func isBadContractID(err error) bool {
-	return strings.Contains(err.Error(), "is not a valid contract address") ||
-		strings.Contains(err.Error(), "is not a contract address")
+	return errors.Is(err, stellar.ErrInvalidContractID)
 }
 
 // intParam parses a query parameter, falling back on anything unparseable
@@ -1911,9 +2012,8 @@ func validateSubscription(req subscribeRequest) error {
 			return err
 		}
 	}
-	u, err := url.Parse(req.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return errors.New("url must be an absolute http or https URL")
+	if err := refresher.ValidateWebhookURL(req.URL); err != nil {
+		return err
 	}
 	return nil
 }
